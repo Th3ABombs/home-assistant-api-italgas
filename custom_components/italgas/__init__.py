@@ -1,35 +1,31 @@
 """Integrazione Italgas per Home Assistant."""
 from __future__ import annotations
 
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
 from .api import ItalgasClient
-from .const import CONF_PDR, DOMAIN
-from .coordinator import ItalgasCoordinator
+from .const import CONF_PDR
+from .coordinator import ItalgasConfigEntry, ItalgasCoordinator, pricing_from_options
 
 PLATFORMS = [Platform.SENSOR]
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_setup_entry(hass: HomeAssistant, entry: ItalgasConfigEntry) -> bool:
     # sessione dedicata: cookie jar separato da quello condiviso di HA
     session = async_create_clientsession(hass)
     pdr = entry.data[CONF_PDR]
     client = ItalgasClient(
         entry.data[CONF_USERNAME], entry.data[CONF_PASSWORD], pdr, session=session
     )
-    coordinator = ItalgasCoordinator(hass, client, pdr)
+    coordinator = ItalgasCoordinator(hass, client, pdr, pricing_from_options(entry.options))
     await coordinator.async_config_entry_first_refresh()
 
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
+    entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
 
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    if ok:
-        hass.data[DOMAIN].pop(entry.entry_id)
-    return ok
+async def async_unload_entry(hass: HomeAssistant, entry: ItalgasConfigEntry) -> bool:
+    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)

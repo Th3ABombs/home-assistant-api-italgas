@@ -9,6 +9,13 @@
           "pdr": "PDR"
         },
         "description": "Italgas customer portal credentials. Leave PdR empty to use the first supply on the account."
+      },
+      "reauth_confirm": {
+        "title": "Italgas",
+        "data": {
+          "password": "Password"
+        },
+        "description": "The password for {username} on the Italgas portal is no longer valid. Enter the new password."
       }
     },
     "error": {
@@ -18,7 +25,8 @@
       "pdr_not_found": "This PdR is not associated with the account"
     },
     "abort": {
-      "already_configured": "This PDR is already configured"
+      "already_configured": "This PDR is already configured",
+      "reauth_successful": "Re-authentication successful"
     }
   },
   "entity": {
@@ -31,6 +39,42 @@
       },
       "last_period_consumption": {
         "name": "Last period consumption"
+      },
+      "last_period_cost": {
+        "name": "Last period cost"
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Gas prices",
+        "description": "Prices from your gas bill, used to estimate the monthly cost. Leave the first four fields empty to disable cost estimation. Costs are computed only from the start date onwards; months already imported keep the price they were computed with.",
+        "data": {
+          "price_gas": "Gas sale price",
+          "price_network": "Network and system charges",
+          "fixed_monthly": "Fixed monthly fee (sale + network)",
+          "price_start": "Prices valid from",
+          "coeff_c": "Conversion coefficient C",
+          "excise_zone": "Excise duty zone"
+        },
+        "data_description": {
+          "price_gas": "Bill: \"spesa per la vendita di gas naturale\", €/Smc",
+          "price_network": "Bill: \"spesa per la rete e gli oneri generali di sistema\", average €/Smc",
+          "fixed_monthly": "Bill: \"Quota fissa\", €/month",
+          "coeff_c": "Bill: \"Coefficiente di conversione (C)\""
+        }
+      }
+    },
+    "error": {
+      "incomplete_pricing": "Fill in all four price fields, or leave them all empty"
+    }
+  },
+  "selector": {
+    "excise_zone": {
+      "options": {
+        "nord": "North",
+        "centro_sud": "Centre-South"
       }
     }
   }

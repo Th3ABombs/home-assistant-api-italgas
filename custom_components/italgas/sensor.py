@@ -10,7 +10,6 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorEntityDescription,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfVolume
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -19,7 +18,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .api import Reading, period_consumption
 from .const import CONF_PDR, DOMAIN
-from .coordinator import ItalgasCoordinator
+from .coordinator import ItalgasConfigEntry, ItalgasCoordinator
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -71,26 +70,33 @@ SENSORS: tuple[ItalgasSensorDescription, ...] = (
 
 
 async def async_setup_entry(
-    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
+    hass: HomeAssistant, entry: ItalgasConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
-    coordinator: ItalgasCoordinator = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities(ItalgasSensor(coordinator, entry, d) for d in SENSORS)
+    coordinator = entry.runtime_data
+    entities: list[SensorEntity] = [ItalgasSensor(coordinator, entry, d) for d in SENSORS]
+    if coordinator.pricing is not None:
+        entities.append(ItalgasCostSensor(coordinator, entry))
+    async_add_entities(entities)
+
+
+def _device_info(pdr: str) -> DeviceInfo:
+    return DeviceInfo(
+        identifiers={(DOMAIN, pdr)},
+        name=f"Contatore gas {pdr}",
+        manufacturer="Italgas",
+    )
 
 
 class ItalgasSensor(CoordinatorEntity[ItalgasCoordinator], SensorEntity):
     _attr_has_entity_name = True
     entity_description: ItalgasSensorDescription
 
-    def __init__(self, coordinator, entry: ConfigEntry, description) -> None:
+    def __init__(self, coordinator, entry: ItalgasConfigEntry, description) -> None:
         super().__init__(coordinator)
         self.entity_description = description
         pdr = entry.data.get(CONF_PDR) or entry.entry_id
         self._attr_unique_id = f"{pdr}_{description.key}"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, pdr)},
-            name=f"Contatore gas {pdr}",
-            manufacturer="Italgas",
-        )
+        self._attr_device_info = _device_info(pdr)
 
     @property
     def native_value(self):
@@ -100,3 +106,40 @@ class ItalgasSensor(CoordinatorEntity[ItalgasCoordinator], SensorEntity):
     def extra_state_attributes(self):
         fn = self.entity_description.attrs_fn
         return fn(self.coordinator.data) if fn else None
+
+
+class ItalgasCostSensor(CoordinatorEntity[ItalgasCoordinator], SensorEntity):
+    """Costo stimato dell'ultimo periodo di lettura (di solito un mese)."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "last_period_cost"
+    _attr_device_class = SensorDeviceClass.MONETARY
+    # niente state_class: lo storico è la statistica esterna italgas:gas_cost_<PdR>
+    _attr_native_unit_of_measurement = "EUR"
+    _attr_suggested_display_precision = 2
+
+    def __init__(self, coordinator: ItalgasCoordinator, entry: ItalgasConfigEntry) -> None:
+        super().__init__(coordinator)
+        pdr = entry.data.get(CONF_PDR) or entry.entry_id
+        self._attr_unique_id = f"{pdr}_last_period_cost"
+        self._attr_device_info = _device_info(pdr)
+
+    @property
+    def native_value(self):
+        costs = self.coordinator.costs()
+        return costs[-1].cost if costs else None
+
+    @property
+    def extra_state_attributes(self):
+        costs = self.coordinator.costs()
+        if not costs:
+            return None
+        return {
+            "dal": costs[-1].start.isoformat(),
+            "al": costs[-1].end.isoformat(),
+            "consumo_smc": costs[-1].smc,
+            "storico": [
+                {"data": c.end.isoformat(), "consumo_smc": c.smc, "costo_eur": c.cost}
+                for c in costs[-24:]
+            ],
+        }

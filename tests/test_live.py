@@ -106,10 +106,51 @@ async def test_setup_and_import(recorder_mock, hass, socket_enabled, real_sessio
     assert all(r["change"] >= 0 for r in rows)
 
     # secondo aggiornamento: nessun duplicato, somma invariata
-    coordinator = hass.data[DOMAIN][result["result"].entry_id]
+    coordinator = result["result"].runtime_data
     await coordinator.async_refresh()
     await hass.async_block_till_done()
     await async_wait_recording_done(hass)
     rows2 = await get_instance(hass).async_add_executor_job(_stats)
     assert len(rows2) == len(rows)
     assert rows2[-1]["sum"] == rows[-1]["sum"]
+
+    # stima costi: con i prezzi nelle opzioni l'integrazione si ricarica e
+    # importa la statistica in € dalle letture salvate, senza contattare il portale
+    entry = result["result"]
+    hass.config_entries.async_update_entry(
+        entry,
+        options={
+            "price_gas": 0.40,
+            "price_network": 0.27,
+            "fixed_monthly": 14.0,
+            "price_start": "2026-06-01",
+            "coeff_c": 1.0,
+            "excise_zone": "nord",
+        },
+    )
+    with patch.object(
+        entry.runtime_data.client, "get_readings", side_effect=AssertionError("portale contattato")
+    ):
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        await async_wait_recording_done(hass)
+
+    cost_id = f"{DOMAIN}:gas_cost_{pdr}"
+
+    def _cost_stats():
+        return statistics_during_period(
+            hass, start, None, {cost_id}, "month", None, {"change", "sum"}
+        ).get(cost_id, [])
+
+    cost_rows = await get_instance(hass).async_add_executor_job(_cost_stats)
+    print(f"COSTI MENSILI ({len(cost_rows)}):")
+    for r in cost_rows:
+        print(" ", dt_util.as_local(dt_util.utc_from_timestamp(r["start"])).date(),
+              "change", r["change"], "sum", r["sum"])
+    assert cost_rows and all(r["change"] >= 0 for r in cost_rows)
+    cost_state = next(
+        s for s in hass.states.async_all("sensor") if s.entity_id.endswith("costo_ultimo_periodo")
+        or s.entity_id.endswith("last_period_cost")
+    )
+    print("SENSORE COSTO:", cost_state.state, cost_state.attributes.get("al"))
+    assert float(cost_state.state) > 0

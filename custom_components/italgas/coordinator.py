@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from datetime import date, datetime, timedelta
+from typing import Any
 
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.models import (
@@ -14,6 +16,7 @@ from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
     get_last_statistics,
 )
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfVolume
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
@@ -23,15 +26,49 @@ from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import VolumeConverter
 
 from .api import ItalgasAuthError, ItalgasClient, ItalgasError, Reading
-from .const import DEFAULT_SCAN_INTERVAL, DOMAIN, HISTORY_YEARS, MIN_FETCH_INTERVAL
+from .const import (
+    CONF_COEFF_C,
+    CONF_EXCISE_ZONE,
+    CONF_FIXED_MONTHLY,
+    CONF_PRICE_GAS,
+    CONF_PRICE_NETWORK,
+    CONF_PRICE_START,
+    DEFAULT_SCAN_INTERVAL,
+    DOMAIN,
+    HISTORY_YEARS,
+    MIN_FETCH_INTERVAL,
+)
+from .cost import PeriodCost, Pricing, period_costs
 
 STORAGE_VERSION = 1
 
 _LOGGER = logging.getLogger(__name__)
 
 
+type ItalgasConfigEntry = ConfigEntry[ItalgasCoordinator]
+
+
 def statistic_id_for(pdr: str) -> str:
     return f"{DOMAIN}:gas_{pdr}"
+
+
+def cost_statistic_id_for(pdr: str) -> str:
+    return f"{DOMAIN}:gas_cost_{pdr}"
+
+
+def pricing_from_options(options: Mapping[str, Any]) -> Pricing | None:
+    """Prezzi dalle opzioni dell'integrazione; None se la stima costi è disattivata."""
+    try:
+        return Pricing(
+            gas=float(options[CONF_PRICE_GAS]),
+            network=float(options[CONF_PRICE_NETWORK]),
+            fixed_monthly=float(options[CONF_FIXED_MONTHLY]),
+            start=date.fromisoformat(options[CONF_PRICE_START]),
+            coeff_c=float(options.get(CONF_COEFF_C, 1.0)),
+            excise_zone=options.get(CONF_EXCISE_ZONE, "nord"),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def reading_start(d: date) -> datetime:
@@ -77,6 +114,29 @@ def build_statistics(
     return stats
 
 
+def build_cost_statistics(
+    costs: list[PeriodCost],
+    last_start: datetime | None,
+    last_sum: float | None,
+) -> list[StatisticData]:
+    """Statistiche di costo (€) da aggiungere dopo l'ultima già presente.
+
+    Come per i consumi, `sum` è cumulativo: al primo import la lettura che apre
+    il primo periodo vale 0, poi ogni lettura aggiunge il costo del suo periodo.
+    """
+    stats: list[StatisticData] = []
+    total = last_sum or 0.0
+    if costs and last_start is None:
+        stats.append(StatisticData(start=reading_start(costs[0].start), state=0.0, sum=0.0))
+    for c in costs:
+        start = reading_start(c.end)
+        if last_start is not None and start <= last_start:
+            continue
+        total = round(total + c.cost, 2)
+        stats.append(StatisticData(start=start, state=total, sum=total))
+    return stats
+
+
 def needs_fetch(
     latest: date | None,
     last_fetch: datetime | None,
@@ -111,13 +171,21 @@ def reading_from_dict(d: dict) -> Reading:
 
 
 class ItalgasCoordinator(DataUpdateCoordinator[list[Reading]]):
-    def __init__(self, hass: HomeAssistant, client: ItalgasClient, pdr: str) -> None:
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        client: ItalgasClient,
+        pdr: str,
+        pricing: Pricing | None = None,
+    ) -> None:
         super().__init__(
             hass, _LOGGER, name=DOMAIN, update_interval=DEFAULT_SCAN_INTERVAL
         )
         self.client = client
         self.pdr = pdr
+        self.pricing = pricing
         self.statistic_id = statistic_id_for(pdr)
+        self.cost_statistic_id = cost_statistic_id_for(pdr)
         self._store: Store[dict] = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{pdr}")
         self._cache: list[Reading] | None = None
         self._last_fetch: datetime | None = None
@@ -139,16 +207,30 @@ class ItalgasCoordinator(DataUpdateCoordinator[list[Reading]]):
             }
         )
 
+    def costs(self) -> list[PeriodCost]:
+        """Costo stimato di ogni periodo (vuoto se i prezzi non sono configurati)."""
+        if self.pricing is None or not self.data:
+            return []
+        return period_costs(self.data, self.pricing)
+
     async def _async_update_data(self) -> list[Reading]:
+        readings = await self._update_readings()
+        if self.pricing is not None:
+            await self._import_cost_statistics(period_costs(readings, self.pricing))
+        return readings
+
+    async def _update_readings(self) -> list[Reading]:
         await self._load_cache()
         last = await get_instance(self.hass).async_add_executor_job(
             get_last_statistics, self.hass, 1, self.statistic_id, True, {"state", "sum"}
         )
         last_row = (last.get(self.statistic_id) or [None])[0]
 
+        # "oggi" nel fuso orario di HA (non quello del sistema operativo)
+        today = dt_util.now().date()
         latest = self._cache[-1].date if self._cache else None
         if last_row is not None and not needs_fetch(
-            latest, self._last_fetch, dt_util.utcnow(), dt_util.now().date()
+            latest, self._last_fetch, dt_util.utcnow(), today
         ):
             _LOGGER.debug(
                 "Italgas: nessuna richiesta al portale (ultima lettura %s, ultimo accesso %s)",
@@ -159,11 +241,11 @@ class ItalgasCoordinator(DataUpdateCoordinator[list[Reading]]):
         # primo avvio: tutto lo storico disponibile; poi solo gli ultimi 12 mesi
         start = None
         if last_row is None:
-            start = date.today() - timedelta(days=365 * HISTORY_YEARS)
+            start = today - timedelta(days=365 * HISTORY_YEARS)
 
         _LOGGER.info("Italgas: richiesta letture al portale")
         try:
-            readings = await self.client.get_readings(start=start)
+            readings = await self.client.get_readings(start=start, end=today)
         except ItalgasAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except ItalgasError as err:
@@ -201,5 +283,32 @@ class ItalgasCoordinator(DataUpdateCoordinator[list[Reading]]):
         _LOGGER.info(
             "Italgas: importo %d letture in %s (%s → %s)",
             len(stats), self.statistic_id, stats[0]["start"].date(), stats[-1]["start"].date(),
+        )
+        async_add_external_statistics(self.hass, metadata, stats)
+
+    async def _import_cost_statistics(self, costs: list[PeriodCost]) -> None:
+        last = await get_instance(self.hass).async_add_executor_job(
+            get_last_statistics, self.hass, 1, self.cost_statistic_id, True, {"sum"}
+        )
+        last_row = (last.get(self.cost_statistic_id) or [None])[0]
+        stats = build_cost_statistics(
+            costs,
+            dt_util.utc_from_timestamp(last_row["start"]) if last_row else None,
+            last_row.get("sum") if last_row else None,
+        )
+        if not stats:
+            return
+        metadata = StatisticMetaData(
+            mean_type=StatisticMeanType.NONE,
+            has_sum=True,
+            name=f"Costo gas {self.pdr}",
+            source=DOMAIN,
+            statistic_id=self.cost_statistic_id,
+            unit_class=None,
+            unit_of_measurement="EUR",  # come i sensori di costo della dashboard Energia
+        )
+        _LOGGER.info(
+            "Italgas: importo %d costi in %s (%s → %s)",
+            len(stats), self.cost_statistic_id, stats[0]["start"].date(), stats[-1]["start"].date(),
         )
         async_add_external_statistics(self.hass, metadata, stats)

@@ -9,6 +9,13 @@
           "password": "Password",
           "pdr": "PDR"
         }
+      },
+      "reauth_confirm": {
+        "title": "Italgas",
+        "data": {
+          "password": "Password"
+        },
+        "description": "La password di {username} sul portale Italgas non è più valida. Inserisci quella nuova."
       }
     },
     "error": {
@@ -18,7 +25,8 @@
       "pdr_not_found": "Questo PdR non è associato all'account"
     },
     "abort": {
-      "already_configured": "Questo PDR è già configurato"
+      "already_configured": "Questo PDR è già configurato",
+      "reauth_successful": "Autenticazione aggiornata"
     }
   },
   "entity": {
@@ -31,6 +39,42 @@
       },
       "last_period_consumption": {
         "name": "Consumo ultimo periodo"
+      },
+      "last_period_cost": {
+        "name": "Costo ultimo periodo"
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Prezzi del gas",
+        "description": "Prezzi dalla bolletta, per stimare il costo mensile. Lascia vuoti i primi quattro campi per disattivare la stima. I costi sono calcolati solo dalla data di inizio; i mesi già importati restano con il prezzo con cui sono stati calcolati.",
+        "data": {
+          "price_gas": "Prezzo vendita gas",
+          "price_network": "Rete e oneri di sistema",
+          "fixed_monthly": "Quota fissa mensile (vendita + rete)",
+          "price_start": "Prezzi validi dal",
+          "coeff_c": "Coefficiente di conversione C",
+          "excise_zone": "Zona accise"
+        },
+        "data_description": {
+          "price_gas": "Bolletta: \"spesa per la vendita di gas naturale\", €/Smc",
+          "price_network": "Bolletta: \"spesa per la rete e gli oneri generali di sistema\", prezzo medio €/Smc",
+          "fixed_monthly": "Bolletta: \"Quota fissa\", €/mese",
+          "coeff_c": "Bolletta: \"Coefficiente di conversione (C)\""
+        }
+      }
+    },
+    "error": {
+      "incomplete_pricing": "Compila tutti e quattro i campi dei prezzi, oppure lasciali tutti vuoti"
+    }
+  },
+  "selector": {
+    "excise_zone": {
+      "options": {
+        "nord": "Nord",
+        "centro_sud": "Centro-Sud"
       }
     }
   }

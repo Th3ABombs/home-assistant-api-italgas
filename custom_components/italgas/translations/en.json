@@ -4,23 +4,24 @@
       "user": {
         "title": "Italgas",
         "data": {
+          "portal": "Portal",
           "username": "Username",
           "password": "Password",
           "pdr": "PDR"
         },
-        "description": "Italgas customer portal credentials. Leave PdR empty to use the first supply on the account."
+        "description": "Select your distributor’s portal and enter its credentials. Leave PdR empty to use the first supply on the account."
       },
       "reauth_confirm": {
         "title": "Italgas",
         "data": {
           "password": "Password"
         },
-        "description": "The password for {username} on the Italgas portal is no longer valid. Enter the new password."
+        "description": "The password for {username} on {portal} is no longer valid. Enter the new password."
       }
     },
     "error": {
       "invalid_auth": "Invalid credentials",
-      "cannot_connect": "Cannot connect to the Italgas portal",
+      "cannot_connect": "Cannot connect to the selected portal",
       "unknown": "Unexpected error",
       "pdr_not_found": "This PdR is not associated with the account"
     },
@@ -75,6 +76,12 @@
       "options": {
         "nord": "North",
         "centro_sud": "Centre-South"
+      }
+    },
+    "portal": {
+      "options": {
+        "italgas": "MyItalgas",
+        "toscana_energia": "MyToscanaEnergia"
       }
     }
   }

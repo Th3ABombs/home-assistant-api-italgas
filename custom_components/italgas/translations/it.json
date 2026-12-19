@@ -3,8 +3,9 @@
     "step": {
       "user": {
         "title": "Italgas",
-        "description": "Credenziali del portale clienti.italgas.it. Lascia vuoto il PdR per usare la prima fornitura dell'account.",
+        "description": "Scegli il portale del distributore e inserisci le relative credenziali. Lascia vuoto il PdR per usare la prima fornitura dell'account.",
         "data": {
+          "portal": "Portale",
           "username": "Username",
           "password": "Password",
           "pdr": "PDR"
@@ -15,12 +16,12 @@
         "data": {
           "password": "Password"
         },
-        "description": "La password di {username} sul portale Italgas non è più valida. Inserisci quella nuova."
+        "description": "La password di {username} su {portal} non è più valida. Inserisci quella nuova."
       }
     },
     "error": {
       "invalid_auth": "Credenziali non valide",
-      "cannot_connect": "Impossibile contattare il portale Italgas",
+      "cannot_connect": "Impossibile contattare il portale selezionato",
       "unknown": "Errore imprevisto",
       "pdr_not_found": "Questo PdR non è associato all'account"
     },
@@ -75,6 +76,12 @@
       "options": {
         "nord": "Nord",
         "centro_sud": "Centro-Sud"
+      }
+    },
+    "portal": {
+      "options": {
+        "italgas": "MyItalgas",
+        "toscana_energia": "MyToscanaEnergia"
       }
     }
   }

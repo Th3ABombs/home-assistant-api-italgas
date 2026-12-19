@@ -16,7 +16,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .api import Reading, period_consumption
+from .api import PROVIDERS, Reading, period_consumption
 from .const import CONF_PDR, DOMAIN
 from .coordinator import ItalgasConfigEntry, ItalgasCoordinator
 
@@ -79,11 +79,11 @@ async def async_setup_entry(
     async_add_entities(entities)
 
 
-def _device_info(pdr: str) -> DeviceInfo:
+def _device_info(pdr: str, portal: str) -> DeviceInfo:
     return DeviceInfo(
         identifiers={(DOMAIN, pdr)},
         name=f"Contatore gas {pdr}",
-        manufacturer="Italgas",
+        manufacturer=PROVIDERS[portal],
     )
 
 
@@ -96,7 +96,7 @@ class ItalgasSensor(CoordinatorEntity[ItalgasCoordinator], SensorEntity):
         self.entity_description = description
         pdr = entry.data.get(CONF_PDR) or entry.entry_id
         self._attr_unique_id = f"{pdr}_{description.key}"
-        self._attr_device_info = _device_info(pdr)
+        self._attr_device_info = _device_info(pdr, coordinator.client.portal)
 
     @property
     def native_value(self):
@@ -122,7 +122,7 @@ class ItalgasCostSensor(CoordinatorEntity[ItalgasCoordinator], SensorEntity):
         super().__init__(coordinator)
         pdr = entry.data.get(CONF_PDR) or entry.entry_id
         self._attr_unique_id = f"{pdr}_last_period_cost"
-        self._attr_device_info = _device_info(pdr)
+        self._attr_device_info = _device_info(pdr, coordinator.client.portal)
 
     @property
     def native_value(self):

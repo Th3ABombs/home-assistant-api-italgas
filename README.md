@@ -23,6 +23,20 @@ Oltre ai sensori, l'integrazione importa le letture come statistica esterna
 - al primo avvio scarica tutto lo storico disponibile sul portale;
 - agli aggiornamenti successivi aggiunge solo le letture nuove.
 
+A ogni download, l'integrazione confronta gli indici del contatore con
+quelli già registrati per le stesse date. Se il portale rettifica una lettura
+o restituisce dati più vecchi dell'ultimo indice salvato, l'aggiornamento
+si ferma. Verifica la data segnalata e confronta le letture del portale
+con le statistiche in Home Assistant prima di correggere lo storico.
+
+Dopo aver inviato nuovi consumi o costi al Recorder, l'integrazione rilegge
+le statistiche e verifica date, valori e cumulativi. Se la conferma manca,
+segnala un errore. All'aggiornamento successivo riparte dai dati presenti
+nel Recorder. Le letture già confermate restano in cache anche se fallisce
+il salvataggio dei soli costi.
+Al riavvio l'integrazione attende che Home Assistant abbia completato
+l'avvio per permettere al Recorder di elaborare le scritture.
+
 Per usarla: Impostazioni → Dashboard → Energia → Consumo gas → aggiungi
 **Gas <PdR>** (non il sensore "Lettura contatore", che registrerebbe i consumi
 nel giorno in cui HA scarica la lettura e non nel mese corretto).

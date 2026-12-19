@@ -1,7 +1,9 @@
 """DataUpdateCoordinator per Italgas + importazione statistiche storiche."""
 from __future__ import annotations
 
+import asyncio
 import logging
+import math
 from collections.abc import Mapping
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -15,6 +17,7 @@ from homeassistant.components.recorder.models import (
 from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
     get_last_statistics,
+    statistics_during_period,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfVolume
@@ -170,6 +173,29 @@ def reading_from_dict(d: dict) -> Reading:
     )
 
 
+type Snapshot = dict[float, tuple[float, float]]
+
+
+def _same_value(a: float, b: float) -> bool:
+    """Tollera solo gli errori di rappresentazione, anche per indici grandi."""
+    return math.isclose(a, b, rel_tol=0, abs_tol=1e-8)
+
+
+def _check_overlap(readings: list[Reading], recorded: Snapshot) -> None:
+    """Confronta gli indici comuni, senza ricostruire i cumulativi passati."""
+    if recorded and reading_start(readings[-1].date).timestamp() < max(recorded):
+        raise UpdateFailed("Il portale è indietro rispetto all'ultima lettura registrata")
+    for reading in readings:
+        if not math.isfinite(reading.value) or reading.value < 0:
+            raise UpdateFailed(f"Indice del contatore non valido per il {reading.date}")
+        existing = recorded.get(reading_start(reading.date).timestamp())
+        if existing is not None and not _same_value(reading.value, existing[0]):
+            raise UpdateFailed(
+                f"Lettura del {reading.date} diversa dallo storico. "
+                "Verificare il portale e le statistiche prima di proseguire."
+            )
+
+
 class ItalgasCoordinator(DataUpdateCoordinator[list[Reading]]):
     def __init__(
         self,
@@ -199,13 +225,59 @@ class ItalgasCoordinator(DataUpdateCoordinator[list[Reading]]):
             self._last_fetch = dt_util.parse_datetime(ts)
 
     async def _save_cache(self, readings: list[Reading]) -> None:
-        self._cache, self._last_fetch = readings, dt_util.utcnow()
+        fetched = dt_util.utcnow()
         await self._store.async_save(
             {
-                "last_fetch": self._last_fetch.isoformat(),
+                "last_fetch": fetched.isoformat(),
                 "readings": [reading_to_dict(r) for r in readings],
             }
         )
+        self._cache, self._last_fetch = readings, fetched
+
+    async def _snapshot(self, sid: str, start: datetime) -> Snapshot:
+        """Legge solo la serie interessata, nell'unità dell'import."""
+        units = {"volume": UnitOfVolume.CUBIC_METERS} if sid == self.statistic_id else None
+        rows = await get_instance(self.hass).async_add_executor_job(
+            statistics_during_period, self.hass, start, None, {sid}, "hour", units,
+            {"state", "sum"},
+        )
+        result: Snapshot = {}
+        for row in rows.get(sid, []):
+            state, total = row.get("state"), row.get("sum")
+            if (
+                state is None or total is None
+                or not math.isfinite(state) or not math.isfinite(total)
+            ):
+                raise UpdateFailed("Statistiche incomplete nel Recorder")
+            result[row["start"]] = (state, total)
+        return result
+
+    async def _append_verified(
+        self, metadata: StatisticMetaData, stats: list[StatisticData], before: Snapshot
+    ) -> None:
+        """La messa in coda non conferma che il Recorder abbia salvato i punti."""
+        expected = before.copy()
+        for point in stats:
+            expected[point["start"].timestamp()] = (point["state"], point["sum"])
+        async_add_external_statistics(self.hass, metadata, stats)
+        try:
+            async with asyncio.timeout(30):
+                await get_instance(self.hass).async_block_till_done()
+        except TimeoutError as err:
+            raise UpdateFailed("Tempo esaurito in attesa del Recorder") from err
+        start = dt_util.utc_from_timestamp(min(expected))
+        # La coda può risultare vuota mentre il Recorder sta ancora scrivendo.
+        # Ripetere solo la lettura, mai l'invio delle statistiche.
+        for delay in (0, 0.05, 0.2, 0.5):
+            if delay:
+                await asyncio.sleep(delay)
+            after = await self._snapshot(metadata["statistic_id"], start)
+            if after.keys() == expected.keys() and all(
+                _same_value(after[t][0], state) and _same_value(after[t][1], total)
+                for t, (state, total) in expected.items()
+            ):
+                return
+        raise UpdateFailed("Il Recorder non ha confermato le statistiche attese")
 
     def costs(self) -> list[PeriodCost]:
         """Costo stimato di ogni periodo (vuoto se i prezzi non sono configurati)."""
@@ -222,7 +294,7 @@ class ItalgasCoordinator(DataUpdateCoordinator[list[Reading]]):
     async def _update_readings(self) -> list[Reading]:
         await self._load_cache()
         last = await get_instance(self.hass).async_add_executor_job(
-            get_last_statistics, self.hass, 1, self.statistic_id, True, {"state", "sum"}
+            get_last_statistics, self.hass, 1, self.statistic_id, False, {"state", "sum"}
         )
         last_row = (last.get(self.statistic_id) or [None])[0]
 
@@ -255,14 +327,25 @@ class ItalgasCoordinator(DataUpdateCoordinator[list[Reading]]):
         if not readings:
             raise UpdateFailed("Nessuna lettura trovata")
 
-        self._import_statistics(readings, last_row)
+        await self._import_statistics(readings, last_row)
         await self._save_cache(readings)
         return readings
 
-    def _import_statistics(self, readings: list[Reading], last_row) -> None:
+    async def _import_statistics(self, readings: list[Reading], last_row) -> None:
         last_start = (
             dt_util.utc_from_timestamp(last_row["start"]) if last_row else None
         )
+        start = reading_start(readings[0].date)
+        if last_start:
+            start = min(start, last_start)
+        before = await self._snapshot(self.statistic_id, start)
+        # Il download può essere lungo. Non scrivere su una base cambiata nel frattempo.
+        latest = max(before, default=None)
+        if latest != (last_row["start"] if last_row else None) or (
+            last_row and before[latest] != (last_row.get("state"), last_row.get("sum"))
+        ):
+            raise UpdateFailed("Statistiche modificate durante il download")
+        _check_overlap(readings, before)
         stats = build_statistics(
             readings,
             last_start,
@@ -284,7 +367,7 @@ class ItalgasCoordinator(DataUpdateCoordinator[list[Reading]]):
             "Italgas: importo %d letture in %s (%s → %s)",
             len(stats), self.statistic_id, stats[0]["start"].date(), stats[-1]["start"].date(),
         )
-        async_add_external_statistics(self.hass, metadata, stats)
+        await self._append_verified(metadata, stats, before)
 
     async def _import_cost_statistics(self, costs: list[PeriodCost]) -> None:
         last = await get_instance(self.hass).async_add_executor_job(
@@ -311,4 +394,4 @@ class ItalgasCoordinator(DataUpdateCoordinator[list[Reading]]):
             "Italgas: importo %d costi in %s (%s → %s)",
             len(stats), self.cost_statistic_id, stats[0]["start"].date(), stats[-1]["start"].date(),
         )
-        async_add_external_statistics(self.hass, metadata, stats)
+        await self._append_verified(metadata, stats, {})

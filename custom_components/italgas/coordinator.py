@@ -25,7 +25,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import VolumeConverter
 
-from .api import ItalgasAuthError, ItalgasClient, ItalgasError, Reading
+from .api import TOSCANA_ENERGIA, WINDOW_DAYS, ItalgasAuthError, ItalgasClient, ItalgasError, Reading
 from .const import (
     CONF_COEFF_C,
     CONF_EXCISE_ZONE,
@@ -161,6 +161,32 @@ def reading_to_dict(r: Reading) -> dict:
     return {"date": r.date.isoformat(), "value": r.value, "kind": r.kind, "meter": r.meter}
 
 
+def _toscana_series(
+    readings: list[Reading], last_row: dict | None, cached: list[Reading] | None
+) -> list[Reading]:
+    """Evita di cumulare più mesi o due matricole in un solo incremento."""
+    first = len(readings) - 1
+    while first > 0:
+        prev, cur = readings[first - 1], readings[first]
+        if prev.meter != cur.meter or prev.date != cur.date.replace(day=1) - timedelta(days=1):
+            _LOGGER.warning("Storico Toscana Energia continuo solo dal %s", cur.date)
+            break
+        if cur.value < prev.value:
+            raise UpdateFailed("Indice Toscana Energia in diminuzione sulla stessa matricola")
+        first -= 1
+    series = readings[first:]
+    if last_row is not None:
+        last_start = dt_util.utc_from_timestamp(last_row["start"])
+        match = next((r for r in series if reading_start(r.date) == last_start), None)
+        if match is None or match.value != last_row["state"]:
+            raise UpdateFailed("Le teleletture non coincidono con l'ultimo indice importato")
+        if not cached or not cached[-1].meter:
+            raise UpdateFailed("Manca la matricola salvata per lo storico Toscana Energia")
+        if cached[-1].meter != match.meter:
+            raise UpdateFailed("Matricola Toscana Energia diversa dall'ultima importata")
+    return series
+
+
 def reading_from_dict(d: dict) -> Reading:
     return Reading(
         date=date.fromisoformat(d["date"]),
@@ -243,9 +269,17 @@ class ItalgasCoordinator(DataUpdateCoordinator[list[Reading]]):
         if last_row is None:
             start = today - timedelta(days=365 * HISTORY_YEARS)
 
+        end = today
+        if self.client.portal == TOSCANA_ENERGIA:
+            end = today.replace(day=1) - timedelta(days=1)
+            if last_row is not None:
+                # Anche dopo una lunga interruzione serve la lettura di raccordo.
+                last_date = dt_util.as_local(dt_util.utc_from_timestamp(last_row["start"])).date()
+                start = min(last_date, end - timedelta(days=WINDOW_DAYS))
+
         _LOGGER.info("Italgas: richiesta letture al portale")
         try:
-            readings = await self.client.get_readings(start=start, end=today)
+            readings = await self.client.get_readings(start=start, end=end)
         except ItalgasAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except ItalgasError as err:
@@ -254,6 +288,8 @@ class ItalgasCoordinator(DataUpdateCoordinator[list[Reading]]):
             raise UpdateFailed(f"Errore imprevisto Italgas: {err}") from err
         if not readings:
             raise UpdateFailed("Nessuna lettura trovata")
+        if self.client.portal == TOSCANA_ENERGIA:
+            readings = _toscana_series(readings, last_row, self._cache)
 
         self._import_statistics(readings, last_row)
         await self._save_cache(readings)
@@ -281,8 +317,8 @@ class ItalgasCoordinator(DataUpdateCoordinator[list[Reading]]):
             unit_of_measurement=UnitOfVolume.CUBIC_METERS,
         )
         _LOGGER.info(
-            "Italgas: importo %d letture in %s (%s → %s)",
-            len(stats), self.statistic_id, stats[0]["start"].date(), stats[-1]["start"].date(),
+            "Italgas: importo %d letture (%s → %s)",
+            len(stats), stats[0]["start"].date(), stats[-1]["start"].date(),
         )
         async_add_external_statistics(self.hass, metadata, stats)
 
@@ -308,7 +344,7 @@ class ItalgasCoordinator(DataUpdateCoordinator[list[Reading]]):
             unit_of_measurement="EUR",  # come i sensori di costo della dashboard Energia
         )
         _LOGGER.info(
-            "Italgas: importo %d costi in %s (%s → %s)",
-            len(stats), self.cost_statistic_id, stats[0]["start"].date(), stats[-1]["start"].date(),
+            "Italgas: importo %d costi (%s → %s)",
+            len(stats), stats[0]["start"].date(), stats[-1]["start"].date(),
         )
         async_add_external_statistics(self.hass, metadata, stats)

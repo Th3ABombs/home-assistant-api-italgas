@@ -20,6 +20,7 @@ from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
 )
 
+from custom_components.italgas.api import DEFAULT_PORTAL
 from custom_components.italgas.const import DOMAIN
 
 CREDS = Path(__file__).parent.parent / "credentials.json"
@@ -77,7 +78,12 @@ async def test_setup_and_import(recorder_mock, hass, socket_enabled, real_sessio
     )
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"],
-        {"username": creds["username"], "password": creds["password"], "pdr": ""},
+        {
+            "portal": creds.get("portal", DEFAULT_PORTAL),
+            "username": creds["username"],
+            "password": creds["password"],
+            "pdr": creds.get("pdr") or "",
+        },
     )
     assert result["type"] == "create_entry", result
     pdr = result["data"]["pdr"]

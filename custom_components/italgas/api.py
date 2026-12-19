@@ -1,4 +1,4 @@
-"""Client per il portale clienti Italgas (scraping, nessuna API ufficiale).
+"""Client per i portali MyItalgas e MyToscanaEnergia (scraping, nessuna API ufficiale).
 
 Questo modulo NON importa nulla di Home Assistant, così può essere usato anche
 dagli script di test in `scripts/`.
@@ -17,9 +17,11 @@ Limiti del portale: l'intervallo dataDa/dataA non può superare ~13 mesi
 """
 from __future__ import annotations
 
+import calendar
 import csv
 import io
 import logging
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -28,12 +30,17 @@ from urllib.parse import urljoin
 
 import aiohttp
 from bs4 import BeautifulSoup
+from yarl import URL
 
 _LOGGER = logging.getLogger(__name__)
 
-BASE_URL = "https://clienti.italgas.it/clienti/"
-LOGIN_URL = urljoin(BASE_URL, "login.action")
-SUPPLIES_URL = urljoin(BASE_URL, "elencoLettForn.action")
+DEFAULT_PORTAL = "italgas"
+TOSCANA_ENERGIA = "toscana_energia"
+PORTALS = {
+    DEFAULT_PORTAL: "https://clienti.italgas.it/clienti/",
+    TOSCANA_ENERGIA: "https://clienti.toscanaenergia.eu/clienti/",
+}
+PROVIDERS = {DEFAULT_PORTAL: "Italgas", TOSCANA_ENERGIA: "Toscana Energia"}
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -42,6 +49,7 @@ USER_AGENT = (
 
 WINDOW_DAYS = 365  # ampiezza di ogni richiesta (il portale accetta max ~13 mesi)
 DATE_RE = re.compile(r"\b(\d{2})[/.-](\d{2})[/.-](\d{4})\b")
+INDEX_RE = re.compile(r"[0-9]+(?:[.,][0-9]+)?|[0-9]{1,3}(?:\.[0-9]{3})+,[0-9]+")
 
 
 class ItalgasError(Exception):
@@ -138,7 +146,7 @@ def _normalize_pdr(pdr: str | None) -> str | None:
 
 
 class ItalgasClient:
-    """Client asincrono per il portale Italgas."""
+    """Client asincrono per il portale selezionato."""
 
     def __init__(
         self,
@@ -147,7 +155,13 @@ class ItalgasClient:
         pdr: str | None = None,
         session: aiohttp.ClientSession | None = None,
         debug_dir: str | Path | None = None,
+        *,
+        portal: str = DEFAULT_PORTAL,
     ) -> None:
+        if portal not in PORTALS:
+            raise ValueError("Portale non supportato")
+        self.portal = portal
+        self._base_url = PORTALS[portal]
         self._username = username
         self._password = password
         self.pdr = _normalize_pdr(pdr)
@@ -170,11 +184,27 @@ class ItalgasClient:
 
     async def _request(self, method: str, url: str, **kw) -> tuple[str, str]:
         headers = {"User-Agent": USER_AGENT, **kw.pop("headers", {})}
-        async with self._session.request(
-            method, url, headers=headers, timeout=aiohttp.ClientTimeout(total=60), **kw
-        ) as resp:
-            resp.raise_for_status()
-            return str(resp.url), await resp.text(encoding="utf-8", errors="replace")
+        # Anche le action dei form e i redirect devono restare sul portale scelto.
+        origin = URL(self._base_url).origin()
+        for _ in range(5):
+            target = URL(url, encoded=True)
+            if not target.is_absolute() or target.user is not None or target.origin() != origin:
+                raise ItalgasError("Indirizzo esterno al portale selezionato")
+            async with self._session.request(
+                method, target, headers=headers, timeout=aiohttp.ClientTimeout(total=60),
+                allow_redirects=False, **kw,
+            ) as resp:
+                if resp.status in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("Location")
+                    if not location:
+                        raise ItalgasError("Reindirizzamento del portale non valido")
+                    url = urljoin(str(resp.url), location)
+                    if resp.status not in (307, 308):
+                        method, kw = "GET", {}
+                    continue
+                resp.raise_for_status()
+                return str(resp.url), await resp.text(encoding="utf-8", errors="replace")
+        raise ItalgasError("Troppi reindirizzamenti del portale")
 
     @staticmethod
     def _is_login_page(url: str, html: str) -> bool:
@@ -195,7 +225,7 @@ class ItalgasClient:
 
     # ------------------------------------------------------------------ login
     async def login(self) -> None:
-        url, html = await self._request("GET", LOGIN_URL)
+        url, html = await self._request("GET", urljoin(self._base_url, "login.action"))
         self._dump("01_login_get", html)
         form = BeautifulSoup(html, "html.parser").find("form", id="headerLogin")
         if form is None:
@@ -210,7 +240,7 @@ class ItalgasClient:
         )
         action = urljoin(url, form.get("action") or "login.action")
         url, html = await self._request(
-            "POST", action, data=_multipart(fields), headers={"Referer": LOGIN_URL}
+            "POST", action, data=_multipart(fields), headers={"Referer": url}
         )
         self._dump("02_login_post", html)
 
@@ -226,7 +256,9 @@ class ItalgasClient:
     # -------------------------------------------------------------- forniture
     async def get_supplies(self) -> list[Supply]:
         """Forniture associate all'account (pagina Letture)."""
-        _, html = await self._get_authenticated(SUPPLIES_URL)
+        _, html = await self._get_authenticated(
+            urljoin(self._base_url, "elencoLettForn.action")
+        )
         self._dump("03_forniture", html)
         soup = BeautifulSoup(html, "html.parser")
         supplies: dict[str, Supply] = {}
@@ -249,7 +281,7 @@ class ItalgasClient:
                 readings_id=rid,
                 meter=meter.group(1) if meter else None,
             )
-        _LOGGER.debug("Forniture trovate: %s", list(supplies))
+        _LOGGER.debug("Forniture trovate: %d", len(supplies))
         return list(supplies.values())
 
     async def get_supply(self) -> Supply:
@@ -261,9 +293,7 @@ class ItalgasClient:
         for s in supplies:
             if s.pdr == self.pdr:
                 return s
-        raise ItalgasPdrNotFound(
-            f"PdR {self.pdr} non trovato (disponibili: {[s.pdr for s in supplies]})"
-        )
+        raise ItalgasPdrNotFound("PdR non trovato tra le forniture dell'account")
 
     # --------------------------------------------------------------- letture
     async def _readings_window(
@@ -271,13 +301,21 @@ class ItalgasClient:
     ) -> list[Reading] | None:
         """Letture tra start ed end (max ~13 mesi). None se il portale dà errore."""
         page_url, html = await self._get_authenticated(
-            urljoin(BASE_URL, f"elencoLetture.action?id={supply.readings_id}")
+            urljoin(self._base_url, f"elencoLetture.action?id={supply.readings_id}")
         )
-        form = BeautifulSoup(html, "html.parser").find("form", id="ricercaLetture")
+        page = BeautifulSoup(html, "html.parser")
+        form = page.find("form", id="ricercaLetture")
         if form is None:
             raise ItalgasError("Form ricercaLetture non trovato (il sito è cambiato?)")
 
         fields = _form_fields(form)
+        if self.portal == TOSCANA_ENERGIA:
+            # Il campo pdr può essere vuoto. Il dettaglio riporta il PdR in chiaro.
+            pdrs = set(re.findall(r"(?<!\d)\d{14}(?!\d)", page.get_text(" ", strip=True)))
+            if fields.get("pdr"):
+                pdrs.add(fields["pdr"].strip())
+            if pdrs != {supply.pdr}:
+                raise ItalgasError("PdR del dettaglio letture inatteso")
         fields["dataDa"] = start.strftime("%d/%m/%Y")
         fields["dataA"] = end.strftime("%d/%m/%Y")
         action = urljoin(page_url, form.get("action") or "ricercaLetture.action")
@@ -288,7 +326,12 @@ class ItalgasClient:
         self._dump(f"04_letture_{tag}", html)
 
         soup = BeautifulSoup(html, "html.parser")
+        if self.portal == TOSCANA_ENERGIA and self._is_login_page(url, html):
+            self._logged_in = False
+            raise ItalgasError("Sessione scaduta durante la ricerca delle letture")
         if "Errore di sistema" in html:
+            if self.portal == TOSCANA_ENERGIA:
+                raise ItalgasError("Errore di sistema durante la ricerca delle letture")
             _LOGGER.debug("Errore di sistema per %s - %s", start, end)
             return None
 
@@ -300,18 +343,36 @@ class ItalgasClient:
             _, body = await self._request("GET", urljoin(url, csv_link))
             self._dump(f"05_letture_{tag}", body, "csv")
             if not body.lstrip("﻿").startswith("<"):
-                return self._parse_csv(body)
+                return self._parse_csv(body, strict=self.portal == TOSCANA_ENERGIA)
+        if self.portal == TOSCANA_ENERGIA:
+            if not csv_link and soup.select_one(".pagebanner.not-found"):
+                return []
+            raise ItalgasError("Esportazione CSV delle letture non disponibile")
         # fallback: solo la prima pagina della tabella HTML
         return self._parse_table(soup)
 
     @staticmethod
-    def _parse_csv(body: str) -> list[Reading]:
+    def _parse_csv(body: str, *, strict: bool = False) -> list[Reading]:
         out: list[Reading] = []
         reader = csv.DictReader(io.StringIO(body.lstrip("﻿")), delimiter=";")
+        if strict:
+            columns = [k.strip().lower() for k in reader.fieldnames or []]
+            required = ("data lettura", "lettura", "tipologia lettura", "matricola contatore")
+            if any(columns.count(k) != 1 for k in required):
+                raise ItalgasError("Intestazioni CSV non valide")
         for row in reader:
+            if strict and (None in row or None in row.values()):
+                raise ItalgasError("Riga CSV incompleta")
             row = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
             d = _parse_date(row.get("data lettura", ""))
             v = _parse_number(row.get("lettura", ""))
+            if strict and row["tipologia lettura"].casefold() == "telelettura":
+                if (
+                    d is None or v is None or not math.isfinite(v)
+                    or not row["matricola contatore"]
+                    or not INDEX_RE.fullmatch(row["lettura"])
+                ):
+                    raise ItalgasError("Telelettura CSV non valida")
             if d is None or v is None:
                 continue
             out.append(
@@ -323,6 +384,8 @@ class ItalgasClient:
                     raw=row,
                 )
             )
+        if strict and not out:
+            raise ItalgasError("Esportazione CSV delle letture vuota")
         return out
 
     @staticmethod
@@ -372,16 +435,31 @@ class ItalgasClient:
 
         by_date: dict[date, Reading] = {}
         win_end = end
-        while win_end > start:
+        while win_end >= start:
             win_start = max(start, win_end - timedelta(days=WINDOW_DAYS))
             rows = await self._readings_window(supply, win_start, win_end)
             if not rows:
                 break
             for r in rows:
+                if self.portal == TOSCANA_ENERGIA:
+                    # Lo stesso mese può contenere anche rilevazioni intermedie.
+                    if (r.kind or "").casefold() != "telelettura":
+                        continue
+                    if r.date.day != calendar.monthrange(r.date.year, r.date.month)[1]:
+                        continue
+                    if not win_start <= r.date <= win_end:
+                        raise ItalgasError("Telelettura fuori dal periodo richiesto")
+                    previous = by_date.get(r.date)
+                    if previous and (previous.meter, previous.value) != (r.meter, r.value):
+                        raise ItalgasError("Teleletture discordanti nello stesso giorno")
                 by_date.setdefault(r.date, r)
             win_end = win_start - timedelta(days=1)
 
-        return sorted(by_date.values(), key=lambda r: r.date)
+        readings = sorted(by_date.values(), key=lambda r: r.date)
+        if self.portal == TOSCANA_ENERGIA and readings:
+            if not supply.meter or readings[-1].meter != supply.meter:
+                raise ItalgasError("Matricola diversa da quella della fornitura")
+        return readings
 
 
 def period_consumption(readings: list[Reading]) -> list[tuple[date, float]]:

@@ -3,6 +3,7 @@ from datetime import timedelta
 
 DOMAIN = "italgas"
 CONF_PDR = "pdr"
+CONF_PORTAL = "portal"
 # Ogni quanto il coordinator si "sveglia". Il portale viene contattato solo se
 # manca la lettura del mese precedente e comunque al massimo ogni MIN_FETCH_INTERVAL.
 DEFAULT_SCAN_INTERVAL = timedelta(hours=6)

@@ -5,8 +5,8 @@ from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
-from .api import ItalgasClient
-from .const import CONF_PDR
+from .api import DEFAULT_PORTAL, ItalgasClient
+from .const import CONF_PDR, CONF_PORTAL
 from .coordinator import ItalgasConfigEntry, ItalgasCoordinator, pricing_from_options
 
 PLATFORMS = [Platform.SENSOR]
@@ -17,7 +17,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ItalgasConfigEntry) -> b
     session = async_create_clientsession(hass)
     pdr = entry.data[CONF_PDR]
     client = ItalgasClient(
-        entry.data[CONF_USERNAME], entry.data[CONF_PASSWORD], pdr, session=session
+        entry.data[CONF_USERNAME], entry.data[CONF_PASSWORD], pdr, session=session,
+        portal=entry.data.get(CONF_PORTAL, DEFAULT_PORTAL),
     )
     coordinator = ItalgasCoordinator(hass, client, pdr, pricing_from_options(entry.options))
     await coordinator.async_config_entry_first_refresh()

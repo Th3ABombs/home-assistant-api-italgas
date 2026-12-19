@@ -43,7 +43,8 @@ async def main() -> int:
         creds["pdr"] = None
 
     client = api.ItalgasClient(
-        creds["username"], creds["password"], creds.get("pdr"), debug_dir=ROOT / "debug"
+        creds["username"], creds["password"], creds.get("pdr"),
+        debug_dir=ROOT / "debug", portal=creds.get("portal", api.DEFAULT_PORTAL),
     )
     try:
         await client.login()
